@@ -5,6 +5,11 @@
 // ── State ────────────────────────────────────────────────
 let currentProject = null;   // sanitized project name used in API paths
 let activeVideo    = null;   // { card, video, overlay } currently playing
+let publishPollTimer = null;
+let publishLogCursor = 0;
+let latestPublishStatus = null;
+let awaitingPublishStart = false;
+const ELAPSED_UPDATE_INTERVAL_MS = 10000;
 
 // ── DOM refs ─────────────────────────────────────────────
 const errorBanner   = document.getElementById('error-banner');
@@ -38,6 +43,7 @@ const projectTitleInput = document.getElementById('project-title-input');
 const projectDivider  = document.getElementById('project-divider');
 const logPanel      = document.getElementById('log-panel');
 const logOutput     = document.getElementById('log-output');
+const clearLogBtn   = document.getElementById('clear-log-btn');
 const clipGrid      = document.getElementById('clip-grid');
 const publishBtn    = document.getElementById('publish-btn');
 
@@ -59,15 +65,26 @@ function showLog() {
 function hideLog() {
   logPanel.style.display = 'none';
   logOutput.textContent = '';
+  publishLogCursor = 0;
+  latestPublishStatus = null;
+  awaitingPublishStart = false;
+  updateClearLogButton();
 }
 function appendLog(line) {
   logOutput.textContent += line + '\n';
   logPanel.scrollTop = logPanel.scrollHeight;
 }
 
+function updateClearLogButton(status = latestPublishStatus) {
+  const hasSavedLog = Array.isArray(status?.logs) && status.logs.length > 0;
+  const isBusy = status?.state === 'running' || status?.state === 'cancelling';
+  clearLogBtn.disabled = !currentProject || isBusy || !hasSavedLog;
+}
+
 let elapsedTimer = null;
-function startElapsed() {
-  const start = Date.now();
+function startElapsed(startMs = Date.now()) {
+  stopElapsed();
+  const start = startMs;
   function fmt(ms) {
     const s = Math.floor(ms / 1000);
     const m = Math.floor(s / 60);
@@ -80,7 +97,7 @@ function startElapsed() {
     lines[lines.length - 2] = `⏱ Elapsed: ${fmt(Date.now() - start)}`;
     logOutput.textContent = lines.join('\n');
     logPanel.scrollTop = logPanel.scrollHeight;
-  }, 1000);
+  }, ELAPSED_UPDATE_INTERVAL_MS);
 }
 function stopElapsed() {
   clearInterval(elapsedTimer);
@@ -140,6 +157,104 @@ async function publishDVD(projectName) {
   return apiCall('POST', `/api/project/${projectName}/publish`);
 }
 
+async function getPublishStatus(projectName) {
+  return apiCall('GET', `/api/project/${projectName}/publish_status`);
+}
+
+async function clearPublishLog(projectName) {
+  return apiCall('POST', `/api/project/${projectName}/publish_log/clear`);
+}
+
+async function cancelPublish(projectName) {
+  return apiCall('POST', `/api/project/${projectName}/publish/cancel`);
+}
+
+function setPublishButtonBusy(isBusy) {
+  publishBtn.disabled = isBusy;
+  publishBtn.textContent = isBusy ? '⏳ Publishing…' : '🔴 Publish DVD';
+}
+
+function stopPublishTracking(resetButton = true) {
+  clearInterval(publishPollTimer);
+  publishPollTimer = null;
+  stopElapsed();
+  awaitingPublishStart = false;
+  if (resetButton) refreshPublishBtn();
+  if (resetButton) publishBtn.textContent = '🔴 Publish DVD';
+}
+
+function applyPublishStatus(status, { resetLog = false } = {}) {
+  latestPublishStatus = status;
+  if (resetLog) {
+    logOutput.textContent = '';
+    publishLogCursor = 0;
+  }
+
+  const logs = Array.isArray(status.logs) ? status.logs : [];
+  if (logs.length > publishLogCursor) {
+    showLog();
+    logs.slice(publishLogCursor).forEach(appendLog);
+    publishLogCursor = logs.length;
+  }
+
+  if (status.started_at && !elapsedTimer) {
+    const startMs = Date.parse(status.started_at);
+    startElapsed(Number.isNaN(startMs) ? Date.now() : startMs);
+  }
+
+  if (status.state === 'running' || status.state === 'cancelling') {
+    awaitingPublishStart = false;
+    setPublishButtonBusy(true);
+    updateClearLogButton(status);
+    return;
+  }
+
+  if (awaitingPublishStart && status.state === 'idle') {
+    setPublishButtonBusy(true);
+    updateClearLogButton({ ...status, state: 'running' });
+    return;
+  }
+
+  stopPublishTracking(status.state !== 'running');
+
+  if (status.state === 'failed' && status.error) {
+    appendLog(status.error);
+  }
+
+  if (status.state === 'failed') {
+    showError(`Publish failed: ${status.detail || status.message}`);
+  } else if (status.state === 'cancelled') {
+    appendLog('Publish cancelled.');
+  } else if (status.state === 'stalled') {
+    showError(status.detail || status.message);
+  }
+
+  updateClearLogButton(status);
+}
+
+async function pollPublishStatus(projectName, options = {}) {
+  if (!projectName) return;
+  try {
+    const status = await getPublishStatus(projectName);
+    if (currentProject !== projectName) return;
+    applyPublishStatus(status, options);
+  } catch (_) {
+    // The publish POST may still be running even if a poll fails.
+  }
+}
+
+function startPublishTracking(projectName, { resetLog = false } = {}) {
+  clearInterval(publishPollTimer);
+  if (resetLog) {
+    showLog();
+    logOutput.textContent = '';
+    publishLogCursor = 0;
+  }
+  setPublishButtonBusy(true);
+  pollPublishStatus(projectName, { resetLog });
+  publishPollTimer = setInterval(() => pollPublishStatus(projectName), 1000);
+}
+
 // ── Project header ────────────────────────────────────────
 function showProjectHeader(name, count) {
   projectTitleEl.textContent = `Project: ${name}`;
@@ -161,10 +276,10 @@ function hideSetupArea() {
   setupArea.style.display = 'none';
 }
 
-// ── Close project ─────────────────────────────────────────
-closeBtn.addEventListener('click', () => {
+function closeProjectView() {
   currentProject = null;
   activeVideo = null;
+  stopPublishTracking(false);
   clipGrid.innerHTML = '';
   projectHeader.style.display = 'none';
   projectDivider.style.display = 'none';
@@ -173,6 +288,38 @@ closeBtn.addEventListener('click', () => {
   clearError();
   setupArea.style.display = 'flex';
   loadRecentProjects();
+}
+
+clearLogBtn.addEventListener('click', async () => {
+  if (!currentProject || clearLogBtn.disabled) return;
+  clearLogBtn.disabled = true;
+  try {
+    await clearPublishLog(currentProject);
+    hideLog();
+    clearError();
+  } catch (err) {
+    updateClearLogButton();
+    showError(`Could not clear publish log: ${err.message}`);
+  }
+});
+
+// ── Close project ─────────────────────────────────────────
+closeBtn.addEventListener('click', async () => {
+  if (currentProject) {
+    try {
+      const status = await getPublishStatus(currentProject);
+      if (status.state === 'running' || status.state === 'cancelling') {
+        const okay = confirm('Publishing is still running. Stop it and close this project?');
+        if (!okay) return;
+        await cancelPublish(currentProject);
+        await pollPublishStatus(currentProject, { resetLog: false });
+      }
+    } catch (err) {
+      showError(`Could not close project cleanly: ${err.message}`);
+      return;
+    }
+  }
+  closeProjectView();
 });
 
 // ── Rename project (click title to edit) ─────────────────
@@ -621,6 +768,15 @@ async function openRecentProject(p) {
     hideSetupArea();
     showProjectHeader(p.project_name, data.clips.length);
     renderClips(data.clips);
+    if (p.status === 'publishing' || p.publish_progress?.state === 'running' || p.publish_progress?.state === 'cancelling') {
+      startPublishTracking(p.sanitized_name, { resetLog: true });
+    } else if (
+      p.publish_progress?.state === 'failed' ||
+      p.publish_progress?.state === 'stalled' ||
+      p.publish_progress?.state === 'cancelled'
+    ) {
+      applyPublishStatus(p.publish_progress, { resetLog: true });
+    }
   } catch (err) {
     showError(`Failed to open project: ${err.message}`);
   }
@@ -734,24 +890,18 @@ splitBtn.addEventListener('click', async () => {
 // ── Publish DVD ───────────────────────────────────────────
 publishBtn.addEventListener('click', async () => {
   clearError();
-  publishBtn.disabled = true;
-  publishBtn.textContent = '⏳ Publishing…';
-  showLog();
-  appendLog('Starting DVD authoring pipeline…');
+  awaitingPublishStart = true;
+  startPublishTracking(currentProject, { resetLog: true });
 
   try {
-    const result = await publishDVD(currentProject);
-    appendLog('Building menu video…');
-    appendLog('Running dvdauthor…');
-    appendLog('Creating ISO…');
-    appendLog(`✅ Done! Output: ${result.iso_path || 'see output/ folder'}`);
+    await publishDVD(currentProject);
+    awaitingPublishStart = false;
+    await pollPublishStatus(currentProject);
   } catch (err) {
-    const step   = err.data?.step   ? ` [${err.data.step}]`  : '';
-    const stderr = err.data?.stderr ? `\n${err.data.stderr}` : '';
-    appendLog(`❌ Error${step}: ${err.message}${stderr}`);
+    awaitingPublishStart = false;
+    await pollPublishStatus(currentProject);
+    const step = err.data?.step ? ` [${err.data.step}]` : '';
     showError(`Publish failed${step}: ${err.message}`);
-    publishBtn.disabled = false;
-    publishBtn.textContent = '🔴 Publish DVD';
   }
 });
 

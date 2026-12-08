@@ -280,6 +280,32 @@
       max-height: 180px;
       overflow-y: auto;
     }
+    #log-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    #log-title {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: #d7d7d7;
+    }
+    #clear-log-btn {
+      background: transparent;
+      border: 1px solid #4f4f4f;
+      border-radius: 4px;
+      color: #cfcfcf;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    #clear-log-btn:hover { background: #252525; }
+    #clear-log-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
     #log-output {
       font-family: monospace;
       font-size: 0.82rem;
@@ -632,6 +658,10 @@
 
 <!-- Status log -->
 <div id="log-panel">
+  <div id="log-header">
+    <div id="log-title">Publish Log</div>
+    <button id="clear-log-btn" type="button" disabled>Clear log</button>
+  </div>
   <pre id="log-output"></pre>
 </div>
 

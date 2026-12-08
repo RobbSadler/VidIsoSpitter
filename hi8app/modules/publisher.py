@@ -14,11 +14,17 @@ Steps:
 """
 
 import os
+import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
+
+
+RunFn = Callable[[list[str], dict | None], tuple[bool, str]]
 
 
 # ---------------------------------------------------------------------------
@@ -85,9 +91,12 @@ def _run(cmd: list[str], env: dict | None = None) -> tuple[bool, str]:
         text=True,
         env={**os.environ, **(env or {})},
     )
+    command = " ".join(shlex.quote(part) for part in cmd)
     if result.returncode != 0:
-        return False, result.stderr or result.stdout
-    return True, result.stderr  # ffmpeg/dvdauthor log to stderr even on success
+        output = result.stderr or result.stdout
+        return False, f"$ {command}\n{output}".strip()
+    output = result.stderr or result.stdout
+    return True, f"$ {command}\n{output}".strip()
 
 
 def _iso_volume_label(project_name: str) -> str:
@@ -113,19 +122,34 @@ def _is_mpeg2(clip_path: Path) -> bool:
     return result.stdout.strip().lower() == "mpeg2video"
 
 
+def _replace_file(src: Path, dst: Path) -> None:
+    """Copy a staged file into place, replacing any existing destination."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    shutil.copyfile(src, dst)
+    src.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------------------
 # Pipeline steps
 # ---------------------------------------------------------------------------
 
 def _step1_menu_segments(
-    clips: list[dict], clips_dir: Path, menu_dir: Path
+    clips: list[dict],
+    clips_dir: Path,
+    menu_dir: Path,
+    progress=None,
+    run_cmd: RunFn = _run,
 ) -> tuple[bool, list[Path], str]:
     """Extract the first 3 s of each clip as a DVD-resolution segment."""
     segments: list[Path] = []
     for i, clip in enumerate(clips):
+        if progress:
+            progress(f"Extracting menu preview {i + 1}/{len(clips)}", clip.get("title") or clip["filename"])
         src = clips_dir / clip["filename"]
         seg = menu_dir / f"seg_{i + 1:03d}.mp4"
-        ok, err = _run([
+        ok, err = run_cmd([
             "ffmpeg", "-y",
             "-i", str(src),
             "-t", "3",
@@ -141,7 +165,7 @@ def _step1_menu_segments(
 
 
 def _step2_concat_segments(
-    segments: list[Path], menu_dir: Path
+    segments: list[Path], menu_dir: Path, run_cmd: RunFn = _run
 ) -> tuple[bool, Path, str]:
     """Concatenate menu segments into a single background video."""
     concat_txt = menu_dir / "concat.txt"
@@ -149,7 +173,7 @@ def _step2_concat_segments(
     concat_txt.write_text("".join(lines))
 
     bg = menu_dir / "menu_bg.mp4"
-    ok, err = _run([
+    ok, err = run_cmd([
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(concat_txt),
@@ -187,7 +211,7 @@ def _step3_overlay_image(
 
 
 def _step4_compose_menu(
-    bg: Path, overlay: Path, menu_dir: Path
+    bg: Path, overlay: Path, menu_dir: Path, run_cmd: RunFn = _run
 ) -> tuple[bool, Path, str]:
     """Burn the overlay into the background and encode as DVD MPEG-2.
 
@@ -195,7 +219,7 @@ def _step4_compose_menu(
     VOB is guaranteed to have an audio stream (dvdauthor requires it).
     """
     final = menu_dir / "menu_final.mpg"
-    ok, err = _run([
+    ok, err = run_cmd([
         "ffmpeg", "-y",
         "-i", str(bg),
         "-i", str(overlay),
@@ -203,6 +227,8 @@ def _step4_compose_menu(
         "-filter_complex", "[0:v][1:v]overlay=0:0[v]",
         "-map", "[v]",
         "-map", "2:a",
+        # anullsrc is unbounded, so we must stop at the background video's end.
+        "-shortest",
         *_dvd_video_args(),
         str(final),
     ])
@@ -214,6 +240,8 @@ def _step5_encode_clips(
     clips_dir: Path,
     dvd_clips_dir: Path,
     fade_duration: float = 0.0,
+    progress=None,
+    run_cmd: RunFn = _run,
 ) -> tuple[bool, list[Path], str]:
     """Re-encode clips to DVD-compliant MPEG-2.
 
@@ -223,7 +251,10 @@ def _step5_encode_clips(
     """
     dvd_clips_dir.mkdir(parents=True, exist_ok=True)
     encoded: list[Path] = []
-    for clip in clips:
+    for i, clip in enumerate(clips):
+        if progress:
+            label = clip.get("title") or clip["filename"]
+            progress(f"Encoding clip {i + 1}/{len(clips)}", label)
         src = clips_dir / clip["filename"]
         dst = dvd_clips_dir / f"{clip['id']}.mpg"
 
@@ -239,24 +270,17 @@ def _step5_encode_clips(
                 f"afade=t=in:st=0:d={fade_duration},"
                 f"afade=t=out:st={fade_out_start}:d={fade_duration}"
             )
-            ok, err = _run([
+            ok, err = run_cmd([
                 "ffmpeg", "-y", "-i", str(src),
                 "-vf", vf, "-af", af,
                 "-r", "29.97",
                 *_dvd_video_args(),
                 str(dst),
             ])
-        elif _is_mpeg2(src):
-            ok, err = _run([
-                "ffmpeg", "-y", "-i", str(src),
-                "-c:v", "copy", "-c:a", "ac3", "-ar", "48000",
-                "-f", "dvd",
-                str(dst),
-            ])
         else:
-            ok, err = _run([
+            ok, err = run_cmd([
                 "ffmpeg", "-y", "-i", str(src),
-                "-vf", "scale=720:480", "-r", "29.97",
+                "-vf", "scale=720:480", "-af", "aresample=async=1:first_pts=0", "-r", "29.97",
                 *_dvd_video_args(),
                 str(dst),
             ])
@@ -287,6 +311,8 @@ def _step5b_generate_title_cards(
     dvd_clips_dir: Path,
     title_duration: float = 3.0,
     fade_duration: float = 0.5,
+    progress=None,
+    run_cmd: RunFn = _run,
 ) -> tuple[bool, dict[str, Path], str]:
     """Generate a black title-card MPG for each clip.
 
@@ -302,7 +328,9 @@ def _step5b_generate_title_cards(
     fade_out_start = max(0.0, title_duration - fade_duration)
     paths: dict[str, Path] = {}
 
-    for clip in clips:
+    for i, clip in enumerate(clips):
+        if progress:
+            progress(f"Rendering title card {i + 1}/{len(clips)}", clip.get("title") or clip["id"])
         title = clip.get("title") or f"Clip {clip['id']}"
         out = dvd_clips_dir / f"title_{clip['id']}.mpg"
 
@@ -321,7 +349,7 @@ def _step5b_generate_title_cards(
             f"fade=t=out:st={fade_out_start}:d={fade_duration}"
         )
 
-        ok, err = _run([
+        ok, err = run_cmd([
             "ffmpeg", "-y",
             "-f", "lavfi", "-i", "color=c=black:s=720x480:r=29.97",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
@@ -340,7 +368,7 @@ def _step5b_generate_title_cards(
                 f"fade=t=in:st=0:d={fade_duration},"
                 f"fade=t=out:st={fade_out_start}:d={fade_duration}"
             )
-            ok, err = _run([
+            ok, err = run_cmd([
                 "ffmpeg", "-y",
                 "-loop", "1", "-framerate", "29.97", "-i", str(png),
                 "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
@@ -373,6 +401,11 @@ def _step6_dvdauthor_xml(
     chapter marker sits on the title card VOB so that navigation lands on
     the title first; the clip content VOB immediately follows with no
     separate chapter marker.
+
+    We author the shared menu video in both the VMGM and the titleset menu
+    domains. Without a titleset menu, dvdauthor omits ``VTS_nn_0.VOB`` and
+    genisoimage/mkisofs rejects the authored tree as an invalid DVD-Video
+    layout when creating the ISO.
     """
     dvd_dir = output_dir / "dvd"
     vob_lines = []
@@ -391,11 +424,17 @@ def _step6_dvdauthor_xml(
     <menus>
       <pgc entry="title">
         <vob file="{menu_final}"/>
-        <post>jump titleset 1 title 1;</post>
+        <post>jump title 1;</post>
       </pgc>
     </menus>
   </vmgm>
   <titleset>
+    <menus>
+      <pgc entry="root">
+        <vob file="{menu_final}"/>
+        <post>jump title 1;</post>
+      </pgc>
+    </menus>
     <titles>
       <pgc>
 {vobs}
@@ -409,7 +448,7 @@ def _step6_dvdauthor_xml(
     return xml_path
 
 
-def _step7_dvdauthor(xml_path: Path, dvd_dir: Path) -> tuple[bool, str]:
+def _step7_dvdauthor(xml_path: Path, dvd_dir: Path, run_cmd: RunFn = _run) -> tuple[bool, str]:
     """Run dvdauthor (structure pass + table-of-contents pass).
 
     dvdauthor often exits 0 while printing ERR: lines to stderr, so we
@@ -419,7 +458,7 @@ def _step7_dvdauthor(xml_path: Path, dvd_dir: Path) -> tuple[bool, str]:
     dvd_dir.mkdir(parents=True, exist_ok=True)
     env = {"VIDEO_FORMAT": "NTSC"}
 
-    ok, err = _run(["dvdauthor", "-o", str(dvd_dir), "-x", str(xml_path)], env=env)
+    ok, err = run_cmd(["dvdauthor", "-o", str(dvd_dir), "-x", str(xml_path)], env=env)
     if not ok:
         return False, err
     if "ERR:" in err:
@@ -429,7 +468,7 @@ def _step7_dvdauthor(xml_path: Path, dvd_dir: Path) -> tuple[bool, str]:
     if not ifo.exists() or ifo.stat().st_size == 0:
         return False, f"dvdauthor first pass produced no VIDEO_TS.IFO\n{err}"
 
-    ok, err2 = _run(["dvdauthor", "-T", "-o", str(dvd_dir)], env=env)
+    ok, err2 = run_cmd(["dvdauthor", "-T", "-o", str(dvd_dir)], env=env)
     combined = "\n".join(filter(None, [err, err2]))
     if not ok:
         return False, combined
@@ -440,26 +479,57 @@ def _step7_dvdauthor(xml_path: Path, dvd_dir: Path) -> tuple[bool, str]:
 
 
 def _step8_mkisofs(
-    project_name: str, dvd_dir: Path, output_dir: Path
+    project_name: str, dvd_dir: Path, output_dir: Path, run_cmd: RunFn = _run
 ) -> tuple[bool, Path, str]:
-    """Create the final ISO image."""
+    """Create the final ISO image.
+
+    Prefer a strict DVD-Video image first. Some environments only ship
+    cdrkit's ``genisoimage`` compatibility binary, which may reject an
+    otherwise authored VIDEO_TS tree. In that case, retry as a plain UDF
+    ISO that preserves the authored DVD directory layout.
+    """
     label = _iso_volume_label(project_name)
     iso_path = output_dir / f"{label}.iso"
-    ok, err = _run([
+    ok, err = run_cmd([
         "mkisofs",
         "-dvd-video",
         "-V", label,
         "-o", str(iso_path),
         str(dvd_dir),
     ])
-    return ok, iso_path, err
+    if ok:
+        return True, iso_path, err
+
+    fallback_ok, fallback_err = run_cmd([
+        "genisoimage",
+        "-udf",
+        "-iso-level", "1",
+        "-V", label,
+        "-o", str(iso_path),
+        str(dvd_dir),
+    ])
+    if fallback_ok:
+        combined = "\n".join(filter(None, [
+            err,
+            "mkisofs -dvd-video failed; fell back to a UDF ISO image.",
+            fallback_err,
+        ]))
+        return True, iso_path, combined
+
+    combined = "\n".join(filter(None, [err, fallback_err]))
+    return False, iso_path, combined
 
 
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def publish_project(project_data: dict, project_dir: Path) -> tuple[bool, dict]:
+def publish_project(
+    project_data: dict,
+    project_dir: Path,
+    progress=None,
+    run_cmd: RunFn = _run,
+) -> tuple[bool, dict]:
     """Run the full DVD publishing pipeline.
 
     Reads project_data["output_settings"] for transition configuration:
@@ -486,11 +556,16 @@ def publish_project(project_data: dict, project_dir: Path) -> tuple[bool, dict]:
     menu_dir      = project_dir / "menu"
     output_dir    = project_dir / "output"
     dvd_clips_dir = output_dir / "dvd_clips"
-    dvd_dir       = output_dir / "dvd"
+    authored_dvd_dir = output_dir / "dvd"
+    total_steps   = 8 + (1 if transition == "title" else 0)
+
+    def emit(step_index: int, message: str, detail: str = "") -> None:
+        if progress:
+            progress(step_index, total_steps, message, detail)
 
     # Wipe any artifacts from a previous (possibly failed) publish run so
     # dvdauthor doesn't merge into a stale partial VIDEO_TS structure.
-    for stale in (dvd_dir, dvd_clips_dir):
+    for stale in (authored_dvd_dir, dvd_clips_dir):
         if stale.exists():
             shutil.rmtree(stale)
 
@@ -498,28 +573,41 @@ def publish_project(project_data: dict, project_dir: Path) -> tuple[bool, dict]:
     output_dir.mkdir(exist_ok=True)
 
     # Step 1
-    ok, segments, err = _step1_menu_segments(clips, clips_dir, menu_dir)
+    emit(1, "Preparing menu preview clips", f"{len(clips)} source clip(s)")
+    ok, segments, err = _step1_menu_segments(
+        clips,
+        clips_dir,
+        menu_dir,
+        progress=lambda message, detail="": emit(1, message, detail),
+        run_cmd=run_cmd,
+    )
     if not ok:
         return False, {"error": "Failed to extract menu segments", "step": "menu_segments", "stderr": err}
 
     # Step 2
-    ok, bg, err = _step2_concat_segments(segments, menu_dir)
+    emit(2, "Concatenating menu preview clips")
+    ok, bg, err = _step2_concat_segments(segments, menu_dir, run_cmd=run_cmd)
     if not ok:
         return False, {"error": "Failed to concatenate menu segments", "step": "concat_segments", "stderr": err}
 
     # Step 3 (Pillow — cannot fail fatally)
+    emit(3, "Rendering menu overlay")
     overlay = _step3_overlay_image(project_name, clips, menu_dir)
 
     # Step 4
-    ok, menu_final, err = _step4_compose_menu(bg, overlay, menu_dir)
+    emit(4, "Composing final menu video")
+    ok, menu_final, err = _step4_compose_menu(bg, overlay, menu_dir, run_cmd=run_cmd)
     if not ok:
         return False, {"error": "Failed to compose menu video", "step": "compose_menu", "stderr": err}
 
     # Step 5 — encode clips (with fades if requested)
     apply_fade = transition in ("fade", "title")
+    emit(5, "Encoding DVD clips", f"transition: {transition}")
     ok, _, err = _step5_encode_clips(
         clips, clips_dir, dvd_clips_dir,
         fade_duration=fade_duration if apply_fade else 0.0,
+        progress=lambda message, detail="": emit(5, message, detail),
+        run_cmd=run_cmd,
     )
     if not ok:
         return False, {"error": "Failed to encode clips to DVD format", "step": "encode_clips", "stderr": err}
@@ -527,26 +615,45 @@ def publish_project(project_data: dict, project_dir: Path) -> tuple[bool, dict]:
     # Step 5b — generate title cards if requested
     title_card_paths = None
     if transition == "title":
+        emit(6, "Generating title cards")
         ok, title_card_paths, err = _step5b_generate_title_cards(
             clips, dvd_clips_dir, title_duration, fade_duration,
+            progress=lambda message, detail="": emit(6, message, detail),
+            run_cmd=run_cmd,
         )
         if not ok:
             return False, {"error": "Failed to generate title cards", "step": "title_cards", "stderr": err}
 
-    # Step 6
-    xml_path = _step6_dvdauthor_xml(
-        project_name, clips, output_dir, dvd_clips_dir, menu_final,
-        title_card_paths=title_card_paths,
-    )
+    with tempfile.TemporaryDirectory(prefix="vidisospitter_publish_") as temp_root_str:
+        temp_root = Path(temp_root_str)
+        dvd_dir = temp_root / "dvd"
 
-    # Step 7
-    ok, err = _step7_dvdauthor(xml_path, dvd_dir)
-    if not ok:
-        return False, {"error": "dvdauthor failed", "step": "dvdauthor", "stderr": err}
+        # Step 6
+        xml_step = 7 if transition == "title" else 6
+        emit(xml_step, "Writing dvdauthor project file")
+        xml_path = _step6_dvdauthor_xml(
+            project_name, clips, temp_root, dvd_clips_dir, menu_final,
+            title_card_paths=title_card_paths,
+        )
 
-    # Step 8
-    ok, iso_path, err = _step8_mkisofs(project_name, dvd_dir, output_dir)
-    if not ok:
-        return False, {"error": "mkisofs failed", "step": "mkisofs", "stderr": err}
+        # Step 7
+        author_step = 8 if transition == "title" else 7
+        emit(author_step, "Running dvdauthor")
+        ok, err = _step7_dvdauthor(xml_path, dvd_dir, run_cmd=run_cmd)
+        if not ok:
+            return False, {"error": "dvdauthor failed", "step": "dvdauthor", "stderr": err}
 
-    return True, {"iso_path": str(iso_path.resolve())}
+        # Mirror the authored DVD tree back into the project output for inspection.
+        shutil.copytree(dvd_dir, authored_dvd_dir, dirs_exist_ok=True)
+
+        # Step 8
+        iso_step = 9 if transition == "title" else 8
+        emit(iso_step, "Creating ISO image")
+        ok, staged_iso_path, err = _step8_mkisofs(project_name, dvd_dir, temp_root, run_cmd=run_cmd)
+        if not ok:
+            return False, {"error": "mkisofs failed", "step": "mkisofs", "stderr": err}
+
+        final_iso_path = output_dir / staged_iso_path.name
+        _replace_file(staged_iso_path, final_iso_path)
+
+    return True, {"iso_path": str(final_iso_path.resolve())}

@@ -1,5 +1,9 @@
 import os
 import re
+import signal
+import subprocess
+import shlex
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +18,7 @@ from utils import list_projects, load_project, sanitize_name, save_project
 from utils import load_settings, save_settings
 
 app = Flask(__name__)
+ACTIVE_PUBLISHES: dict[str, dict] = {}
 
 # Load persisted settings and apply projects_dir if one has been saved
 _settings = load_settings()
@@ -27,6 +32,126 @@ PROJECT_SUBDIRS = ["source", "clips", "thumbs", "deleted", "menu", "output"]
 def _is_valid_project_name(name: str) -> bool:
     """Reject characters that are illegal in Windows/Linux directory names."""
     return bool(name) and not name.isspace() and not re.search(r'[\\/:*?"<>|]', name)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _append_publish_log(project_data: dict, message: str) -> None:
+    progress = project_data.setdefault("publish_progress", {})
+    logs = progress.setdefault("logs", [])
+    if not logs or logs[-1] != message:
+        logs.append(message)
+
+
+def _set_publish_progress(
+    project_data: dict,
+    *,
+    state: str,
+    message: str,
+    step: int | None = None,
+    total_steps: int | None = None,
+    detail: str = "",
+    error: str = "",
+) -> None:
+    now = _utc_now()
+    progress = project_data.setdefault("publish_progress", {})
+    if "started_at" not in progress:
+        progress["started_at"] = now
+    progress.update({
+        "state": state,
+        "message": message,
+        "step": step,
+        "total_steps": total_steps,
+        "detail": detail,
+        "error": error,
+        "updated_at": now,
+    })
+    line = message if not detail else f"{message} — {detail}"
+    _append_publish_log(project_data, line)
+
+
+def _coerce_publish_liveness(sanitized: str, project_data: dict) -> dict:
+    """Convert orphaned 'publishing' state into a stalled publish record.
+
+    Publishing runs synchronously inside this Flask process. If a project is
+    marked as running but is not present in ACTIVE_PUBLISHES, the request that
+    owned that work is gone and the persisted state is stale.
+    """
+    progress = project_data.get("publish_progress")
+    if sanitized in ACTIVE_PUBLISHES:
+        return project_data
+
+    running = (
+        project_data.get("status") == "publishing" or
+        (progress and progress.get("state") == "running")
+    )
+    if not running:
+        return project_data
+
+    project_data["status"] = "clips_ready"
+    _set_publish_progress(
+        project_data,
+        state="stalled",
+        message="Publish is no longer running",
+        step=progress.get("step") if progress else None,
+        total_steps=progress.get("total_steps") if progress else None,
+        detail="The previous publish request ended before completion.",
+    )
+    save_project(sanitized, project_data)
+    return project_data
+
+
+def _terminate_publish_process(sanitized: str) -> bool:
+    tracker = ACTIVE_PUBLISHES.get(sanitized)
+    if not tracker:
+        return False
+
+    tracker["cancel_requested"] = True
+    proc = tracker.get("process")
+    if proc is None or proc.poll() is not None:
+        return False
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        for _ in range(10):
+            if proc.poll() is not None:
+                return True
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _run_publish_command(sanitized: str, cmd: list[str], env: dict | None = None) -> tuple[bool, str]:
+    tracker = ACTIVE_PUBLISHES[sanitized]
+    command = " ".join(shlex.quote(part) for part in cmd)
+    if tracker.get("cancel_requested"):
+        return False, f"$ {command}\nPublish cancelled."
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, **(env or {})},
+        start_new_session=True,
+    )
+    tracker["process"] = proc
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        tracker["process"] = None
+
+    output = stderr or stdout or ""
+    text = f"$ {command}\n{output}".strip()
+    if tracker.get("cancel_requested"):
+        return False, (text + "\nPublish cancelled.").strip()
+    if proc.returncode != 0:
+        return False, text
+    return True, text
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +170,9 @@ def api_health():
         "GET  /api/projects",
         "POST /api/project/<project_name>/split",
         "GET  /api/project/<project_name>/clips",
+        "GET  /api/project/<project_name>/publish_status",
+        "POST /api/project/<project_name>/publish_log/clear",
+        "POST /api/project/<project_name>/publish/cancel",
         "PATCH /api/project/<project_name>/clips/<clip_id>",
         "POST /api/project/<project_name>/clips/reorder",
         "DELETE /api/project/<project_name>/clips/<clip_id>",
@@ -214,7 +342,7 @@ def create_project():
         (project_dir / subdir).mkdir(parents=True, exist_ok=True)
 
     # --- write project.json ---
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = _utc_now()
     project_data = {
         "project_id": str(uuid.uuid4()),
         "project_name": project_name,
@@ -242,6 +370,8 @@ def create_project():
 def delete_project(project_name):
     import shutil
     sanitized = sanitize_name(project_name)
+    if sanitized in ACTIVE_PUBLISHES:
+        return jsonify({"error": "Cannot delete a project while publishing is still running"}), 409
     project_dir = utils.PROJECTS_DIR / sanitized
     if not project_dir.is_dir():
         return jsonify({"error": f"Project '{project_name}' not found"}), 404
@@ -495,21 +625,204 @@ def publish(project_name):
     if project_data is None:
         return jsonify({"error": f"Project '{project_name}' not found"}), 404
 
+    if sanitized in ACTIVE_PUBLISHES:
+        return jsonify({"error": "Publish is already running for this project"}), 409
+
     project_dir = utils.PROJECTS_DIR / sanitized
     project_data["status"] = "publishing"
+    project_data["publish_progress"] = {
+        "state": "running",
+        "message": "Queued publish",
+        "step": 0,
+        "total_steps": None,
+        "detail": "",
+        "error": "",
+        "started_at": _utc_now(),
+        "updated_at": _utc_now(),
+        "logs": [],
+    }
+    _append_publish_log(project_data, "Starting DVD authoring pipeline...")
     save_project(sanitized, project_data)
+    ACTIVE_PUBLISHES[sanitized] = {"process": None, "cancel_requested": False}
 
-    ok, payload = publish_project(project_data, project_dir)
-    if not ok:
-        project_data["status"] = "clips_ready"  # roll back status on failure
+    try:
+        def progress_callback(step: int, total_steps: int, message: str, detail: str = "") -> None:
+            _set_publish_progress(
+                project_data,
+                state="running",
+                message=message,
+                step=step,
+                total_steps=total_steps,
+                detail=detail,
+            )
+            save_project(sanitized, project_data)
+
+        ok, payload = publish_project(
+            project_data,
+            project_dir,
+            progress=progress_callback,
+            run_cmd=lambda cmd, env=None: _run_publish_command(sanitized, cmd, env),
+        )
+        tracker = ACTIVE_PUBLISHES.get(sanitized, {})
+        if tracker.get("cancel_requested"):
+            project_data["status"] = "clips_ready"
+            _set_publish_progress(
+                project_data,
+                state="cancelled",
+                message="Publish cancelled",
+                step=project_data.get("publish_progress", {}).get("step"),
+                total_steps=project_data.get("publish_progress", {}).get("total_steps"),
+                detail="Publish was stopped before completion.",
+            )
+            save_project(sanitized, project_data)
+            return jsonify({"error": "Publish cancelled", "step": "cancelled", "stderr": payload.get("stderr", "")}), 409
+        if not ok:
+            project_data["status"] = "clips_ready"  # roll back status on failure
+            _set_publish_progress(
+                project_data,
+                state="failed",
+                message=f"Publish failed [{payload.get('step', 'unknown')}]",
+                step=project_data.get("publish_progress", {}).get("step"),
+                total_steps=project_data.get("publish_progress", {}).get("total_steps"),
+                detail=payload.get("error", ""),
+                error=payload.get("stderr", ""),
+            )
+            save_project(sanitized, project_data)
+            return jsonify(payload), 500
+
+        project_data["status"] = "done"
+        project_data["iso_path"] = payload["iso_path"]
+        _set_publish_progress(
+            project_data,
+            state="done",
+            message="Publish complete",
+            step=project_data.get("publish_progress", {}).get("total_steps"),
+            total_steps=project_data.get("publish_progress", {}).get("total_steps"),
+            detail=payload["iso_path"],
+        )
         save_project(sanitized, project_data)
-        return jsonify(payload), 500
 
-    project_data["status"] = "done"
-    project_data["iso_path"] = payload["iso_path"]
+        return jsonify({"status": "done", "iso_path": payload["iso_path"]}), 200
+    finally:
+        ACTIVE_PUBLISHES.pop(sanitized, None)
+
+
+@app.route("/api/project/<project_name>/publish/cancel", methods=["POST"])
+def cancel_publish(project_name):
+    sanitized = sanitize_name(project_name)
+    project_data = load_project(sanitized)
+    if project_data is None:
+        return jsonify({"error": f"Project '{project_name}' not found"}), 404
+
+    tracker = ACTIVE_PUBLISHES.get(sanitized)
+    if not tracker:
+        project_data = _coerce_publish_liveness(sanitized, project_data)
+        return jsonify({
+            "status": project_data.get("status"),
+            "publish_progress": project_data.get("publish_progress"),
+            "cancelled": False,
+            "message": "No active publish process was found.",
+        }), 200
+
+    terminated = _terminate_publish_process(sanitized)
+    _set_publish_progress(
+        project_data,
+        state="cancelling",
+        step=project_data.get("publish_progress", {}).get("step"),
+        total_steps=project_data.get("publish_progress", {}).get("total_steps"),
+        message="Stopping publish",
+        detail="Waiting for the current encoder/authoring step to exit.",
+    )
     save_project(sanitized, project_data)
+    return jsonify({
+        "status": project_data.get("status"),
+        "publish_progress": project_data.get("publish_progress"),
+        "cancelled": terminated or tracker.get("cancel_requested"),
+    }), 200
 
-    return jsonify({"status": "done", "iso_path": payload["iso_path"]}), 200
+
+@app.route("/api/project/<project_name>/publish_status", methods=["GET"])
+def get_publish_status(project_name):
+    sanitized = sanitize_name(project_name)
+    project_data = load_project(sanitized)
+    if project_data is None:
+        return jsonify({"error": f"Project '{project_name}' not found"}), 404
+
+    project_data = _coerce_publish_liveness(sanitized, project_data)
+    progress = project_data.get("publish_progress")
+    if progress:
+        return jsonify({
+            "status": project_data.get("status"),
+            "iso_path": project_data.get("iso_path"),
+            "is_running": sanitized in ACTIVE_PUBLISHES,
+            **progress,
+        }), 200
+
+    if project_data.get("status") == "publishing":
+        return jsonify({
+            "status": "publishing",
+            "state": "stalled",
+            "message": "Publish was marked as running, but no live progress was saved.",
+            "step": None,
+            "total_steps": None,
+            "detail": "This likely came from an older interrupted publish attempt.",
+            "error": "",
+            "started_at": None,
+            "updated_at": None,
+            "logs": [
+                "Publish was marked as running, but no live progress was saved.",
+                "This likely came from an older interrupted publish attempt.",
+            ],
+            "is_running": False,
+        }), 200
+
+    return jsonify({
+        "status": project_data.get("status"),
+        "state": "idle",
+        "message": "",
+        "step": None,
+        "total_steps": None,
+        "detail": "",
+        "error": "",
+        "started_at": None,
+        "updated_at": None,
+        "logs": [],
+        "iso_path": project_data.get("iso_path"),
+        "is_running": False,
+    }), 200
+
+
+@app.route("/api/project/<project_name>/publish_log/clear", methods=["POST"])
+def clear_publish_log(project_name):
+    sanitized = sanitize_name(project_name)
+    project_data = load_project(sanitized)
+    if project_data is None:
+        return jsonify({"error": f"Project '{project_name}' not found"}), 404
+
+    project_data = _coerce_publish_liveness(sanitized, project_data)
+    progress = project_data.get("publish_progress") or {}
+    state = progress.get("state")
+    if sanitized in ACTIVE_PUBLISHES or state in {"running", "cancelling"}:
+        return jsonify({"error": "Cannot clear the publish log while a publish is running"}), 409
+
+    if "publish_progress" in project_data:
+        project_data.pop("publish_progress", None)
+        save_project(sanitized, project_data)
+
+    return jsonify({
+        "status": project_data.get("status"),
+        "state": "idle",
+        "message": "",
+        "step": None,
+        "total_steps": None,
+        "detail": "",
+        "error": "",
+        "started_at": None,
+        "updated_at": None,
+        "logs": [],
+        "iso_path": project_data.get("iso_path"),
+        "is_running": False,
+    }), 200
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +834,9 @@ def get_projects():
     projects = list_projects()
     projects.sort(key=lambda p: p.get("created_at", ""), reverse=True)
     for p in projects:
-        p["sanitized_name"] = sanitize_name(p["project_name"])
+        sanitized = sanitize_name(p["project_name"])
+        p = _coerce_publish_liveness(sanitized, p)
+        p["sanitized_name"] = sanitized
         p["clip_count"] = len([c for c in p.get("clips", []) if not c.get("deleted")])
     return jsonify(projects), 200
 
@@ -530,4 +845,4 @@ def get_projects():
 
 if __name__ == "__main__":
     utils.PROJECTS_DIR.mkdir(exist_ok=True)
-    app.run(debug=True, port=5000)
+    app.run(debug=True, port=5000, threaded=True)
